@@ -89,57 +89,43 @@ base_body <- read_file(base_request_file)
 base_query <- httr::parse_url(paste0("https://www.facebook.com/?", base_body))$query
 base_query$variables <- NULL
 
-target_tags <- tidyr::expand_grid(country = countries, time_preset = time_presets) %>%
-  transmute(tag = paste0(country, "-", time_preset)) %>%
+dates <- seq.Date(start_date, end_date, by = "day")
+years_needed <- sort(unique(lubridate::year(dates)))
+
+shard_tags <- tidyr::expand_grid(country = countries, time_preset = time_presets, yr = years_needed) %>%
+  transmute(tag = paste0(country, "-", time_preset, "-", yr)) %>%
   pull(tag)
 
-ensure_report_releases <- function(repo, tags) {
-  parsed_repo <- piggyback:::parse_repo(repo)
+shard_repos <- ensure_and_get_releases(report_repo, shard_tags, create_missing = TRUE)
 
-  walk(unique(tags), function(tag) {
-    release_exists <- tryCatch({
-      gh::gh(
-        "/repos/:owner/:repo/releases/tags/:tag",
-        owner = parsed_repo[[1]],
-        repo = parsed_repo[[2]],
-        tag = tag
-      )
-      TRUE
-    }, error = function(e) FALSE)
-
-    if (release_exists) {
-      return(invisible(TRUE))
-    }
-
-    message(glue("Creating missing release {tag}"))
-    gh::gh(
-      "POST /repos/:owner/:repo/releases",
-      owner = parsed_repo[[1]],
-      repo = parsed_repo[[2]],
-      tag_name = tag,
-      name = tag,
-      body = "Data release",
-      draft = FALSE,
-      prerelease = FALSE
-    )
-  })
+if (min(dates) <= as.Date("2026-11-30")) {
+  legacy_tags <- tidyr::expand_grid(country = countries, time_preset = time_presets) %>%
+    transmute(tag = paste0(country, "-", time_preset)) %>%
+    pull(tag)
+  legacy_repos <- ensure_and_get_releases(report_repo, legacy_tags, create_missing = FALSE)
+  all_repos <- bind_rows(shard_repos, legacy_repos)
+} else {
+  all_repos <- shard_repos
 }
 
-ensure_report_releases(report_repo, target_tags)
-full_repos <- get_full_release(report_repo, tags = target_tags)
 latest_dir <- tempfile("meta-report-latest-")
 dir_create(latest_dir)
 on.exit(unlink(latest_dir, recursive = TRUE, force = TRUE), add = TRUE)
 
-existing_assets <- full_repos %>%
-  filter(!is.na(file_name), file_name != "", file_name != "latest.rds") %>%
-  mutate(
-    report_date = ymd(str_extract(file_name, "\\d{4}-\\d{2}-\\d{2}")),
-    ext = str_extract(file_name, "[^.]+$")
-  ) %>%
-  filter(!is.na(report_date), ext %in% c("rds", "zip")) %>%
-  distinct(tag, report_date, ext) %>%
-  count(tag, report_date, name = "asset_count")
+existing_assets <- if (nrow(all_repos) == 0) {
+  tibble(base_tag = character(), report_date = as.Date(character()), asset_count = integer())
+} else {
+  all_repos %>%
+    filter(!is.na(file_name), file_name != "", file_name != "latest.rds") %>%
+    mutate(
+      base_tag = str_remove(tag, "-\\d{4}$"),
+      report_date = ymd(str_extract(file_name, "\\d{4}-\\d{2}-\\d{2}")),
+      ext = str_extract(file_name, "[^.]+$")
+    ) %>%
+    filter(!is.na(report_date), ext %in% c("rds", "zip")) %>%
+    distinct(base_tag, report_date, ext) %>%
+    count(base_tag, report_date, name = "asset_count")
+}
 
 fetch_report_download_uri <- function(country, report_date, time_preset) {
   body <- base_query
@@ -173,12 +159,13 @@ fetch_report_download_uri <- function(country, report_date, time_preset) {
 }
 
 process_report <- function(country, report_date, time_preset) {
-  tag <- paste0(country, "-", time_preset)
-  message(glue("Backfilling {tag} {report_date}"))
+  base_tag <- paste0(country, "-", time_preset)
+  shard_tag <- paste0(base_tag, "-", lubridate::year(report_date))
+  message(glue("Backfilling {shard_tag} {report_date}"))
   
   download_uri <- fetch_report_download_uri(country, report_date, time_preset)
   if (is.na(download_uri)) {
-    message(glue("No download URI for {tag} {report_date}"))
+    message(glue("No download URI for {shard_tag} {report_date}"))
     return(invisible(FALSE))
   }
   
@@ -200,7 +187,7 @@ process_report <- function(country, report_date, time_preset) {
     keep(~ str_detect(.x, country) && str_detect(.x, time_preset))
   
   if (length(extracted_path) == 0) {
-    warning("No extracted advertiser file for ", tag, " ", report_date)
+    warning("No extracted advertiser file for ", shard_tag, " ", report_date)
     return(invisible(FALSE))
   }
   
@@ -217,26 +204,25 @@ process_report <- function(country, report_date, time_preset) {
   }
   
   if (nrow(report_data) == 0) {
-    warning("No rows in extracted report for ", tag, " ", report_date)
+    warning("No rows in extracted report for ", shard_tag, " ", report_date)
     return(invisible(FALSE))
   }
   
   write_rds(report_data, rds_file, compress = "xz")
   
-  latest_tag_dir <- path(latest_dir, tag)
+  pb_upload_file_fr(rds_file, repo = report_repo, tag = shard_tag, releases = shard_repos)
+  pb_upload_file_fr(zip_file, repo = report_repo, tag = shard_tag, releases = shard_repos)
+
+  latest_tag_dir <- path(latest_dir, shard_tag)
   dir_create(latest_tag_dir)
   file.copy(rds_file, path(latest_tag_dir, "latest.rds"), overwrite = TRUE)
-  
-  pb_upload_file_fr(rds_file, repo = report_repo, tag = tag, releases = full_repos)
-  pb_upload_file_fr(zip_file, repo = report_repo, tag = tag, releases = full_repos)
   
   invisible(TRUE)
 }
 
-dates <- seq.Date(start_date, end_date, by = "day")
 jobs <- tidyr::expand_grid(country = countries, time_preset = time_presets, report_date = dates) %>%
-  mutate(tag = paste0(country, "-", time_preset)) %>%
-  left_join(existing_assets, by = c("tag", "report_date")) %>%
+  mutate(base_tag = paste0(country, "-", time_preset)) %>%
+  left_join(existing_assets, by = c("base_tag", "report_date")) %>%
   filter(is.na(asset_count) | asset_count < 2) %>%
   select(country, time_preset, report_date) %>%
   arrange(time_preset, country, report_date)
@@ -245,23 +231,31 @@ if (is.finite(max_jobs)) {
   jobs <- slice_head(jobs, n = max_jobs)
 }
 
-message(glue("Queued {nrow(jobs)} missing report downloads across {length(target_tags)} releases."))
+message(glue("Queued {nrow(jobs)} missing report downloads across {length(shard_tags)} shard releases."))
 
 if (nrow(jobs) == 0) {
   quit(save = "no", status = 0)
 }
+
+upload_failures <- character()
 
 walk2(
   seq_len(nrow(jobs)),
   split(jobs, seq_len(nrow(jobs))),
   ~ {
     message(glue("[{.x}/{nrow(jobs)}]"))
-    try(process_report(.y$country, .y$report_date, .y$time_preset), silent = FALSE)
+    tryCatch(
+      process_report(.y$country, .y$report_date, .y$time_preset),
+      error = function(e) {
+        msg <- glue("{.y$country}-{.y$time_preset} {.y$report_date}: {conditionMessage(e)}")
+        warning("Report processing/upload failed: ", msg)
+        upload_failures <<- c(upload_failures, as.character(msg))
+      }
+    )
     Sys.sleep(runif(1, 0.2, 1.0))
   }
 )
 
-latest_repos <- get_full_release(report_repo, tags = target_tags)
 dir(latest_dir, full.names = TRUE, recursive = FALSE) %>%
   walk(~ {
     latest_file <- path(.x, "latest.rds")
@@ -271,5 +265,23 @@ dir(latest_dir, full.names = TRUE, recursive = FALSE) %>%
     
     tag <- path_file(.x)
     message(glue("Uploading {tag} latest.rds"))
-    pb_upload_file_fr("latest.rds", repo = report_repo, tag = tag, releases = latest_repos, dir = .x)
+    tryCatch(
+      pb_upload_file_fr("latest.rds", repo = report_repo, tag = tag, releases = shard_repos, dir = .x),
+      error = function(e) {
+        msg <- glue("{tag} latest.rds: {conditionMessage(e)}")
+        warning("latest.rds upload failed: ", msg)
+        upload_failures <<- c(upload_failures, as.character(msg))
+      }
+    )
   })
+
+if (length(upload_failures) > 0) {
+  stop(
+    sprintf(
+      "%d report upload(s) failed; first 5:\n- %s",
+      length(upload_failures),
+      paste(head(upload_failures, 5), collapse = "\n- ")
+    ),
+    call. = FALSE
+  )
+}

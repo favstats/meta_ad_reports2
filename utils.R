@@ -373,76 +373,72 @@ pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), release
   if (!file.exists(file_path)) {
     stop("File does not exist: ", file_path)
   }
-  # full_repos$file_name
-  # Obtain release information
-  # releases <- pb_releases(repo = repo, .token = .token)
-  upload_url <- releases$upload_url[releases$tag == tag][1]
-  # print(upload_url)
-  
-  if(is.na(upload_url)){
-    return(NULL)
-  }
-  # Set up the request
-  rsd <- httr::POST(
-    # "POST",
-    url = sub("\\{.+$", "", upload_url),
-    query = list(name = basename(file_path)),
-    httr::add_headers(Authorization = paste("token", .token)),
-    body = httr::upload_file(file_path)
-  )
 
+  upload_url <- releases$upload_url[releases$tag == tag][1]
+  
+  if (is.na(upload_url) || !nzchar(upload_url)) {
+    stop("Missing upload_url for release tag: ", tag)
+  }
+
+  asset_name <- basename(file_path)
+  post_asset <- function() {
+    httr::POST(
+      url = sub("\\{.+$", "", upload_url),
+      query = list(name = asset_name),
+      httr::add_headers(Authorization = paste("token", .token)),
+      body = httr::upload_file(file_path)
+    )
+  }
+
+  rsd <- post_asset()
   r <- piggyback:::parse_repo(repo)
   
-  if(!is.null(httr::content(rsd)$errors[[1]]$code)){
-    # tag <- "EE-last_7_days"
-    
-    df <- releases[releases$tag == tag,]
-    
-    if(basename(file_path) %in% c("latest.rds", "full_repos.rds")){
-      
-      # df <- piggyback:::pb_info(repo = repo, tag = tag, .token = .token)
-      i <- which(stringr::str_detect(df$file_name, "latest|full_repos"))
-      # if (length(i) > 0) {
-      # if (use_timestamps) {
-      #   local_timestamp <- fs::file_info(file_path)$modification_time
-      #   no_update <- local_timestamp <= df[i, "timestamp"]
-      #   if (no_update) {
-      #     cli::cli_warn("Matching or more recent version of {.file {file_path}} found on GH, not uploading.")
-      #     return(invisible(NULL))
-      #   }
-      # }
-      # if (overwrite) {
-      gh::gh("DELETE /repos/:owner/:repo/releases/assets/:id", 
-             owner = r[1], repo = r[2], 
-             id = df$id[i], .token = .token)
-      # }
-      # else {
-      #   cli::cli_warn("Skipping upload of {.file {df$file_name[i]}} as file exists on GitHub and {.code overwrite = FALSE}")
-      #   return(invisible(NULL))
-      # }
-      # }
-      rsd <- httr::POST(
-        # "POST",
-        url = sub("\\{.+$", "", upload_url),
-        query = list(name = basename(file_path)),
-        httr::add_headers(Authorization = paste("token", .token)),
-        body = httr::upload_file(file_path)
-      )
-      
+  if (httr::http_error(rsd)) {
+    status_code <- httr::status_code(rsd)
+    content_body <- tryCatch(httr::content(rsd), error = function(e) list())
+    err_codes <- if (is.list(content_body$errors)) {
+      vapply(content_body$errors, function(e) as.character(if (is.null(e$code)) "" else e$code), character(1))
     } else {
-      print("already there so we skip")
+      character(0)
     }
-      
-    httr::warn_for_status(rsd)
-    # invisible(rsd)
-    
-    return(NULL)
-   
-  
+
+    if (status_code == 422 && "already_exists" %in% err_codes) {
+      if (asset_name %in% c("latest.rds", "full_repos.rds")) {
+        df <- releases[releases$tag == tag & releases$file_name == asset_name, , drop = FALSE]
+        asset_id <- NA_character_
+        if (nrow(df) > 0 && !is.na(df$id[1]) && nzchar(df$id[1])) {
+          asset_id <- as.character(df$id[1])
+        } else {
+          rel <- gh::gh(
+            "/repos/:owner/:repo/releases/tags/:tag",
+            owner = r[1], repo = r[2], tag = tag, .token = .token
+          )
+          matched <- purrr::keep(rel$assets, ~ identical(.x$name, asset_name))
+          if (length(matched) > 0) {
+            asset_id <- as.character(matched[[1]]$id)
+          }
+        }
+
+        if (!is.na(asset_id) && nzchar(asset_id)) {
+          gh::gh(
+            "DELETE /repos/:owner/:repo/releases/assets/:id",
+            owner = r[1], repo = r[2], id = asset_id, .token = .token
+          )
+        }
+
+        rsd <- post_asset()
+        httr::stop_for_status(rsd)
+        return(invisible(rsd))
+      } else {
+        message("Asset already exists on ", tag, ": ", asset_name, " — skipping.")
+        return(invisible(rsd))
+      }
+    }
+
+    err_text <- tryCatch(httr::content(rsd, as = "text", encoding = "UTF-8"), error = function(e) "")
+    stop(sprintf("GitHub upload failed for %s on %s (HTTP %s): %s", asset_name, tag, status_code, err_text))
   }
   
-  # Handle response
-  httr::warn_for_status(rsd)
   invisible(rsd)
 }
 
@@ -538,51 +534,102 @@ release_value <- function(x, default = "") {
   x[[1]]
 }
 
-get_release_assets_for_tags <- function(repo, tags, .token = gh::gh_token()) {
+release_to_tibble <- function(release, owner, repo, fallback_tag) {
+  resolved_tag <- release_value(release$tag_name, release_value(release$name, fallback_tag))
+  release_row <- tibble::tibble(
+    file_name = "",
+    size = 0,
+    timestamp = release_value(release$published_at),
+    tag = resolved_tag,
+    owner = owner,
+    repo = repo,
+    upload_url = release_value(release$upload_url),
+    browser_download_url = release_value(release$html_url),
+    api_download_url = release_value(release$url),
+    id = as.character(release_value(release$id)),
+    state = ""
+  )
+
+  asset_rows <- purrr::map_dfr(release$assets, function(asset) {
+    tibble::tibble(
+      file_name = release_value(asset$name),
+      size = release_value(asset$size, 0),
+      timestamp = release_value(asset$updated_at),
+      tag = resolved_tag,
+      owner = owner,
+      repo = repo,
+      upload_url = release_value(release$upload_url),
+      browser_download_url = release_value(asset$browser_download_url),
+      api_download_url = release_value(asset$url),
+      id = as.character(release_value(asset$id)),
+      state = release_value(asset$state)
+    )
+  })
+
+  dplyr::bind_rows(asset_rows, release_row)
+}
+
+ensure_and_get_releases <- function(repo, tags, create_missing = TRUE, .token = gh::gh_token()) {
   r <- piggyback:::parse_repo(repo)
   tags <- unique(tags)
-  
+
   purrr::map_dfr(tags, function(tag) {
-    release <- gh::gh(
-      "/repos/:owner/:repo/releases/tags/:tag",
-      owner = r[[1]],
-      repo = r[[2]],
-      tag = tag,
-      .token = .token
-    )
-    
-    release_row <- tibble::tibble(
-      file_name = "",
-      size = 0,
-      timestamp = release_value(release$published_at),
-      tag = release_value(release$name, tag),
-      owner = r[[1]],
-      repo = r[[2]],
-      upload_url = release_value(release$upload_url),
-      browser_download_url = release_value(release$html_url),
-      api_download_url = release_value(release$url),
-      id = as.character(release_value(release$id)),
-      state = ""
-    )
-    
-    asset_rows <- purrr::map_dfr(release$assets, function(asset) {
-      tibble::tibble(
-        file_name = release_value(asset$name),
-        size = release_value(asset$size, 0),
-        timestamp = release_value(asset$updated_at),
-        tag = release_value(release$name, tag),
+    release <- tryCatch(
+      gh::gh(
+        "/repos/:owner/:repo/releases/tags/:tag",
         owner = r[[1]],
         repo = r[[2]],
-        upload_url = release_value(release$upload_url),
-        browser_download_url = release_value(asset$browser_download_url),
-        api_download_url = release_value(asset$url),
-        id = as.character(release_value(asset$id)),
-        state = release_value(asset$state)
+        tag = tag,
+        .token = .token
+      ),
+      error = function(e) {
+        if (!grepl("404", conditionMessage(e), fixed = TRUE)) {
+          stop(e)
+        }
+        NULL
+      }
+    )
+
+    if (is.null(release)) {
+      if (!isTRUE(create_missing)) {
+        return(tibble::tibble())
+      }
+      message(glue::glue("Creating missing release {tag}"))
+      release <- tryCatch(
+        gh::gh(
+          "POST /repos/:owner/:repo/releases",
+          owner = r[[1]],
+          repo = r[[2]],
+          tag_name = tag,
+          name = tag,
+          body = "Data release",
+          draft = FALSE,
+          prerelease = FALSE,
+          .token = .token
+        ),
+        error = function(e) {
+          if (grepl("422", conditionMessage(e), fixed = TRUE)) {
+            return(
+              gh::gh(
+                "/repos/:owner/:repo/releases/tags/:tag",
+                owner = r[[1]],
+                repo = r[[2]],
+                tag = tag,
+                .token = .token
+              )
+            )
+          }
+          stop(e)
+        }
       )
-    })
-    
-    dplyr::bind_rows(asset_rows, release_row)
+    }
+
+    release_to_tibble(release, owner = r[[1]], repo = r[[2]], fallback_tag = tag)
   })
+}
+
+get_release_assets_for_tags <- function(repo, tags, .token = gh::gh_token()) {
+  ensure_and_get_releases(repo = repo, tags = tags, create_missing = FALSE, .token = .token)
 }
 
 # Define a function to perform the operation

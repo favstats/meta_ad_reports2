@@ -381,6 +381,22 @@ pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), release
   }
 
   asset_name <- basename(file_path)
+  r <- piggyback:::parse_repo(repo)
+
+  # Pre-delete mutable assets so post_asset() succeeds in one request instead of hitting 422
+  if (asset_name %in% c("latest.rds", "full_repos.rds")) {
+    df <- releases[releases$tag == tag & releases$file_name == asset_name, , drop = FALSE]
+    if (nrow(df) > 0 && !is.na(df$id[1]) && nzchar(df$id[1])) {
+      tryCatch(
+        gh::gh(
+          "DELETE /repos/:owner/:repo/releases/assets/:id",
+          owner = r[1], repo = r[2], id = as.character(df$id[1]), .token = .token
+        ),
+        error = function(e) NULL
+      )
+    }
+  }
+
   post_asset <- function() {
     httr::POST(
       url = sub("\\{.+$", "", upload_url),
@@ -391,11 +407,36 @@ pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), release
   }
 
   rsd <- post_asset()
-  r <- piggyback:::parse_repo(repo)
-  
+
   if (httr::http_error(rsd)) {
     status_code <- httr::status_code(rsd)
-    content_body <- tryCatch(httr::content(rsd), error = function(e) list())
+    err_text <- tryCatch(httr::content(rsd, as = "text", encoding = "UTF-8"), error = function(e) "")
+
+    if (status_code %in% c(403L, 429L)) {
+      hdrs <- httr::headers(rsd)
+      rem <- hdrs[["x-ratelimit-remaining"]]
+      rst <- suppressWarnings(as.numeric(hdrs[["x-ratelimit-reset"]]))
+      if (identical(rem, "0") || grepl("rate limit", err_text, ignore.case = TRUE)) {
+        wait_sec <- if (!is.na(rst)) max(5L, as.integer(ceiling(rst - as.numeric(Sys.time()))) + 5L) else 65L
+        if (wait_sec <= 900L) {
+          message(sprintf("GitHub rate limit reached uploading %s on %s; sleeping %ds until reset...", asset_name, tag, wait_sec))
+          Sys.sleep(wait_sec)
+          rsd <- post_asset()
+          if (!httr::http_error(rsd)) {
+            return(invisible(rsd))
+          }
+          status_code <- httr::status_code(rsd)
+          err_text <- tryCatch(httr::content(rsd, as = "text", encoding = "UTF-8"), error = function(e) "")
+          if (status_code %in% c(403L, 429L)) {
+            stop(sprintf("RATE_LIMIT_EXHAUSTED: GitHub upload rate-limited for %s on %s (wait=%ds)", asset_name, tag, wait_sec), call. = FALSE)
+          }
+        } else {
+          stop(sprintf("RATE_LIMIT_EXHAUSTED: GitHub upload rate-limited for %s on %s (wait=%ds)", asset_name, tag, wait_sec), call. = FALSE)
+        }
+      }
+    }
+
+    content_body <- tryCatch(jsonlite::fromJSON(err_text, simplifyVector = FALSE), error = function(e) list())
     err_codes <- if (is.list(content_body$errors)) {
       vapply(content_body$errors, function(e) as.character(if (is.null(e$code)) "" else e$code), character(1))
     } else {
@@ -435,7 +476,6 @@ pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), release
       }
     }
 
-    err_text <- tryCatch(httr::content(rsd, as = "text", encoding = "UTF-8"), error = function(e) "")
     stop(sprintf("GitHub upload failed for %s on %s (HTTP %s): %s", asset_name, tag, status_code, err_text))
   }
   

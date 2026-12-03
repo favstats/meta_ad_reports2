@@ -1,7 +1,7 @@
 name: "Meta Reports 30"
 on:
   schedule:
-    - cron: '0 9,10,11,12,21,22,23,0 * * *'
+    - cron: '23 9,11,21,23 * * *'
   workflow_dispatch:
     inputs:
       countries:
@@ -20,6 +20,10 @@ on:
         description: "Optional cap for a test/backfill run"
         required: false
         default: ""
+
+concurrency:
+  group: meta-ad-reports2-publisher
+  cancel-in-progress: false
 
 jobs:
   update-meta-reports:

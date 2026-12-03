@@ -1,7 +1,7 @@
 name: "Meta Reports Yesterday"
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '23 0,12 * * *'
   workflow_dispatch:
     inputs:
       countries:
@@ -20,6 +20,10 @@ on:
         description: "Optional cap for a test/backfill run"
         required: false
         default: ""
+
+concurrency:
+  group: meta-ad-reports2-publisher
+  cancel-in-progress: false
 
 jobs:
   update-meta-reports:

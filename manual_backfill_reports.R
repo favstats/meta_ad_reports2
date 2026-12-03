@@ -51,11 +51,27 @@ env_or_default <- function(name, default) {
   if (nzchar(value)) value else default
 }
 
+EU_TTPA_COUNTRIES <- c(
+  "AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "ES", "FI", "FR", "GR",
+  "HR", "HU", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PL", "PT", "RO",
+  "SE", "SI", "SK", "YT", "AX", "BL", "GF", "GP", "MF", "MQ", "RE"
+)
+
+PRIORITY_COUNTRIES <- c(
+  "US", "GB", "CA", "AU", "BR", "MX", "IN", "CH", "NO", "JP", "KR", "TW",
+  "NZ", "IL", "ZA", "AR", "CO", "CL", "UA", "RS", "SG", "TR"
+)
+
 default_countries <- function() {
-  readRDS("cntry_list.rds") %>%
+  codes <- readRDS("cntry_list.rds") %>%
     pull(iso2) %>%
     str_to_upper() %>%
     unique()
+  include_eu <- tolower(Sys.getenv("INCLUDE_EU_COUNTRIES", "false")) %in% c("1", "true", "yes")
+  if (!include_eu) {
+    codes <- setdiff(codes, EU_TTPA_COUNTRIES)
+  }
+  codes
 }
 
 requested_countries <- Sys.getenv("REPORT_COUNTRIES", unset = "")
@@ -73,7 +89,7 @@ max_jobs <- suppressWarnings(as.integer(max_jobs_env))
 report_repo <- Sys.getenv("REPORT_REPO", unset = "favstats/meta_ad_reports2")
 
 if (!nzchar(max_jobs_env)) {
-  max_jobs <- Inf
+  max_jobs <- 800L
 }
 
 if (is.na(start_date) || is.na(end_date)) {
@@ -221,11 +237,14 @@ process_report <- function(country, report_date, time_preset) {
 }
 
 jobs <- tidyr::expand_grid(country = countries, time_preset = time_presets, report_date = dates) %>%
-  mutate(base_tag = paste0(country, "-", time_preset)) %>%
+  mutate(
+    base_tag = paste0(country, "-", time_preset),
+    priority_rank = match(country, PRIORITY_COUNTRIES, nomatch = 999L)
+  ) %>%
   left_join(existing_assets, by = c("base_tag", "report_date")) %>%
   filter(is.na(asset_count) | asset_count < 2) %>%
-  select(country, time_preset, report_date) %>%
-  arrange(time_preset, country, report_date)
+  arrange(time_preset, priority_rank, country, report_date) %>%
+  select(country, time_preset, report_date)
 
 if (is.finite(max_jobs)) {
   jobs <- slice_head(jobs, n = max_jobs)
@@ -237,24 +256,57 @@ if (nrow(jobs) == 0) {
   quit(save = "no", status = 0)
 }
 
-upload_failures <- character()
+guard_rate_limit <- function(min_remaining = 600L) {
+  rl <- tryCatch(gh::gh("GET /rate_limit", .token = gh_token_value), error = function(e) NULL)
+  if (is.null(rl) || is.null(rl$resources$core)) {
+    return(TRUE)
+  }
+  core <- rl$resources$core
+  rem <- as.integer(core$remaining)
+  if (is.na(rem) || rem >= min_remaining) {
+    return(TRUE)
+  }
+  wait_sec <- max(5L, as.integer(ceiling(as.numeric(core$reset) - as.numeric(Sys.time()))) + 5L)
+  if (wait_sec <= 600L) {
+    message(sprintf("GitHub API remaining=%d (<%d); sleeping %ds for reset...", rem, min_remaining, wait_sec))
+    Sys.sleep(wait_sec)
+    return(TRUE)
+  }
+  message(sprintf("Pausing batch cleanly to preserve GH_PAT headroom (%d remaining, resets in %ds).", rem, wait_sec))
+  FALSE
+}
 
-walk2(
-  seq_len(nrow(jobs)),
-  split(jobs, seq_len(nrow(jobs))),
-  ~ {
-    message(glue("[{.x}/{nrow(jobs)}]"))
-    tryCatch(
-      process_report(.y$country, .y$report_date, .y$time_preset),
-      error = function(e) {
-        msg <- glue("{.y$country}-{.y$time_preset} {.y$report_date}: {conditionMessage(e)}")
+upload_failures <- character()
+rate_exhausted <- FALSE
+
+for (i in seq_len(nrow(jobs))) {
+  if (i == 1L || (i - 1L) %% 75L == 0L) {
+    if (!guard_rate_limit(600L)) {
+      break
+    }
+  }
+
+  job <- jobs[i, , drop = FALSE]
+  message(glue("[{i}/{nrow(jobs)}]"))
+  tryCatch(
+    process_report(job$country, job$report_date, job$time_preset),
+    error = function(e) {
+      msg_txt <- conditionMessage(e)
+      if (grepl("^RATE_LIMIT_EXHAUSTED:", msg_txt)) {
+        message(msg_txt, " — stopping batch cleanly.")
+        rate_exhausted <<- TRUE
+      } else {
+        msg <- glue("{job$country}-{job$time_preset} {job$report_date}: {msg_txt}")
         warning("Report processing/upload failed: ", msg)
         upload_failures <<- c(upload_failures, as.character(msg))
       }
-    )
-    Sys.sleep(runif(1, 0.2, 1.0))
+    }
+  )
+  if (rate_exhausted) {
+    break
   }
-)
+  Sys.sleep(runif(1, 0.2, 1.0))
+}
 
 dir(latest_dir, full.names = TRUE, recursive = FALSE) %>%
   walk(~ {
